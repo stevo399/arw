@@ -343,3 +343,79 @@ def test_untracked_scan_reports_no_tracks_and_unavailable_context(monkeypatch):
         assert summary["tracking_context"] == "unavailable"
     finally:
         _clear_live_state()
+
+
+def _scan_with_a_radial_storm(start_km: float, end_km: float):
+    """One storm on the radar's north ray, from start_km to end_km out."""
+    from datetime import datetime
+
+    import numpy as np
+
+    from src.buffer import BufferedScan
+    from src.detection import DetectedObject, IntensityLayerData
+    from src.parser import SweepData
+
+    azimuths = np.arange(0.0, 360.0, 1.0)
+    ranges_m = np.arange(2000.0, 250001.0, 1000.0)
+    mask = np.zeros((len(azimuths), len(ranges_m)), dtype=bool)
+    gates = (ranges_m >= start_km * 1000.0) & (ranges_m <= end_km * 1000.0)
+    mask[0:3, gates] = True
+    centre_km = (start_km + end_km) / 2.0
+    radar_lat, radar_lon = 33.2892, -111.6700
+    return BufferedScan(
+        timestamp=datetime(2026, 10, 30, 23, 0),
+        site_id="KIWA",
+        reflectivity_data=SweepData(
+            reflectivity=np.where(mask, 45.0, np.nan),
+            azimuths=azimuths, ranges_m=ranges_m,
+            radar_lat=radar_lat, radar_lon=radar_lon,
+            elevation_angle=0.5, elevations=np.full(len(azimuths), 0.5),
+            elevation_angles=[0.5], radar_alt_m=420.0,
+            timestamp="2026-10-30T23:00:00Z",
+        ),
+        detected_objects=[DetectedObject(
+            object_id=1, centroid_lat=radar_lat + centre_km / 111.2, centroid_lon=radar_lon,
+            distance_km=centre_km, bearing_deg=1.0, peak_dbz=45.0, peak_label="heavy precipitation",
+            area_km2=float(mask.sum()) * 1.8,
+            layers=[IntensityLayerData("heavy precipitation", 40, 50, float(mask.sum()) * 1.8)],
+        )],
+        labeled_grid=mask.astype(int),
+        object_masks={1: mask},
+    )
+
+
+def _layers(scan):
+    from src.map_layer import (
+        build_storm_audiom_centroid_geojson, build_storm_centroid_geojson,
+        build_storm_geojson, build_storm_intensity_geojson,
+    )
+    return {
+        "footprints": build_storm_geojson(scan),
+        "intensity": build_storm_intensity_geojson(scan),
+        "audiom": build_storm_audiom_centroid_geojson(scan),
+        "centroids": build_storm_centroid_geojson(scan),
+    }
+
+
+def _kept_object_ids(layer):
+    return {f["properties"].get("object_id") for f in layer["features"] if not f["properties"].get("isLocationAnchor")}
+
+
+def test_a_storm_whose_edge_is_inside_the_radius_is_kept_in_every_layer():
+    """KIWA 2026-10-30 22:44-23:51: a 63-66 dBZ storm of 850-980 km2 had its
+    edge 74 miles from Phoenix and its centre 82-84 miles away.  The filter
+    used the centre, so the storm was missing from all four map layers.
+    """
+    scan = _scan_with_a_radial_storm(start_km=100.0, end_km=160.0)  # edge 62 mi, centre 81 mi
+    radar = scan.reflectivity_data
+    for name, layer in _layers(scan).items():
+        kept = server._map_layer_for_location(layer, scan, radar.radar_lat, radar.radar_lon, 75.0)
+        assert _kept_object_ids(kept) == {1}, f"{name} dropped a storm whose edge is 62 miles away"
+
+
+def test_a_storm_entirely_beyond_the_radius_is_dropped_from_every_layer():
+    scan = _scan_with_a_radial_storm(start_km=130.0, end_km=160.0)  # edge 81 mi
+    radar = scan.reflectivity_data
+    for name, layer in _layers(scan).items():
+        kept = server._map_layer_for_location(layer, scan, radar.radar_lat, radar.radar_lon, 75.0)
+        assert _kept_object_ids(kept) == set(), f"{name} kept a storm 81 miles away"

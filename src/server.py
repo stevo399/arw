@@ -28,6 +28,7 @@ from src.ingest import CACHE_DIR, fetch_scan
 from src.parser import parse_radar_file, extract_sweep_data, extract_velocity, SweepData, VelocityData
 from src.detection import detect_objects_with_grid
 from src.preprocess import preprocess_sweep, refresh_quality_advisory
+from src.contours import polar_vertices_to_lonlat
 from src.geometry import align_field_by_azimuth
 from src.summary import generate_summary
 from src.velocity import analyze_velocity
@@ -737,18 +738,52 @@ def _empty_local_result_anchor(latitude: float, longitude: float) -> dict:
     }
 
 
+def _object_nearest_miles(buffered: BufferedScan, latitude: float, longitude: float) -> dict[int, float]:
+    """Miles from the location to each object's nearest gate centre.
+
+    Relevance is decided by the nearest gate, so a storm whose edge reaches
+    the radius is on the map although its centre is beyond it.  KIWA
+    2026-10-30 22:44-23:51: a 63-66 dBZ storm of 850-980 km2 had its edge 74
+    miles from Phoenix and its centre 82-84 miles away, and the 75-mile map
+    left it out of all four layers.
+    """
+    labels = np.asarray(buffered.labeled_grid)
+    rays, gates = np.nonzero(labels > 0)
+    if rays.size == 0:
+        return {}
+    lonlat = polar_vertices_to_lonlat(rays.astype(float), gates.astype(float), buffered.reflectivity_data)
+    lat_a, lon_a = math.radians(latitude), math.radians(longitude)
+    lat_b, lon_b = np.radians(lonlat[:, 1]), np.radians(lonlat[:, 0])
+    haversine = (
+        np.sin((lat_b - lat_a) / 2) ** 2
+        + math.cos(lat_a) * np.cos(lat_b) * np.sin((lon_b - lon_a) / 2) ** 2
+    )
+    miles = 3958.7613 * 2 * np.arcsin(np.sqrt(np.clip(haversine, 0.0, 1.0)))
+    ids = labels[rays, gates]
+    nearest: dict[int, float] = {}
+    for object_id in np.unique(ids):
+        nearest[int(object_id)] = float(miles[ids == object_id].min())
+    return nearest
+
+
 def _filter_map_features_by_relevance(
     geojson: dict,
     request_latitude: float,
     request_longitude: float,
     radius_miles: float,
     elevation_deg: float,
+    object_distance_miles: dict[int, float] | None = None,
 ) -> dict:
     """Limit interpreted map features to the requested location's vicinity.
 
     This works on a request-local copy of the completed layer. It never
     removes a scan, detected object, or whole-field reflectivity from ARW's
     underlying data; it only keeps remote interpretations out of this map.
+
+    `object_distance_miles` (object id -> miles to its nearest gate, see
+    `_object_nearest_miles`) replaces the centroid distance for the objects
+    it lists.  Bands carry their parent's object id, so every layer keeps
+    or drops the same storms.
     """
     kept_features = []
     omitted_object_ids: set[str] = set()
@@ -766,9 +801,13 @@ def _filter_map_features_by_relevance(
             kept_features.append(feature)
             continue
 
-        distance_miles = _great_circle_distance_miles(
-            request_latitude, request_longitude, centroid_lat, centroid_lon
-        )
+        object_id = properties.get("object_id")
+        if object_distance_miles is not None and object_id in object_distance_miles:
+            distance_miles = object_distance_miles[object_id]
+        else:
+            distance_miles = _great_circle_distance_miles(
+                request_latitude, request_longitude, centroid_lat, centroid_lon
+            )
         if distance_miles > radius_miles:
             omitted_feature_count += 1
             omitted_object_ids.add(str(properties.get("object_id", properties.get("id", "unknown"))))
@@ -829,6 +868,7 @@ def _map_layer_for_location(
         longitude,
         radius_miles,
         float(buffered.reflectivity_data.elevation_angle),
+        _object_nearest_miles(buffered, latitude, longitude),
     )
 
 
