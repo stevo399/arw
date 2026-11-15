@@ -812,8 +812,8 @@ def _band_gate_mask(sweep, lower: float, upper: float) -> np.ndarray:
     HALF-OPEN, CLOSED AT THE BOTTOM -- `lower <= v < upper` -- which is the
     convention `src.detection.classify_intensity` and
     `src.shape_truth.measure_walk_truth` already use, and which
-    `src.contours` was made to match (see `LEVEL_MEMBERSHIP_EPSILON` there
-    for why the geometry was the side that moved and what it cost). Before
+    `src.contours` was made to match (each level is contoured as the binary
+    mask `field >= level`, see `_contour_at_level_raw`). Before
     that, the geometry used contourpy's strict `>` while this used `>=`, so
     a gate sitting exactly on a level was in the evidence a band reported
     and outside the polygon that evidence was attached to: 5,912 such gates

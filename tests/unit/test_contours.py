@@ -1,4 +1,6 @@
 import numpy as np
+import shapely
+from hypothesis import HealthCheck, given, settings, strategies as st
 import pyart
 import pytest
 from pyart.core.transforms import geographic_to_cartesian_aeqd
@@ -213,7 +215,7 @@ def test_isolated_gate_contours_to_its_gate_edge_not_its_gate_centre(sweep):
     range gate out along the beam and half a beamwidth out across it -- at
     that gate's own outer edge.
 
-    Before `_fill_no_data`, no-data was a flat -9999.0, which drove the
+    An early version used a flat -9999.0 for no-data, which drove the
     marching-squares crossing fraction to essentially zero and collapsed the
     boundary onto the echoing gate's CENTRE: an isolated 18 dBZ gate drew
     4.7e-8 km2 against a 0.4383 km2 ground footprint, and every shape in the
@@ -527,3 +529,53 @@ def test_repair_if_invalid_warns_when_buffer_zero_empties_real_content(caplog):
     assert caplog.records[0].levelname == "WARNING"
     assert "(20.0, 30.0)" in message
     assert "1.23456" in message
+
+
+# KATX 2026-09-25 04:07 and 7 other volumes (2026-11-15 map layer audit): bands
+# were drawn by interpolating between gate values, so a strong gate beside
+# much weaker ones got a boundary close to its own centre.  A user walking the
+# intensity layer heard a weaker band on 8.0% of 40+ dBZ ground and 6.3% of
+# 60+ dBZ ground.  Bands now follow gate edges, like `contour_mask`.
+
+def test_a_strong_core_inside_weak_rain_reaches_its_gate_edges(sweep):
+    field = np.full(np.asarray(sweep.reflectivity).shape, np.nan)
+    field[190:210, 590:610] = 25.0
+    field[200:202, 600:602] = 45.0
+    core = np.zeros(field.shape, dtype=bool)
+    core[200:202, 600:602] = True
+
+    drawn = contour_field(field, [40.0], sweep, simplify_m=0.0)[40.0]
+
+    assert _area_km2(drawn, sweep) == pytest.approx(
+        _area_km2(contour_mask(core, sweep, simplify_m=0.0), sweep), rel=0.05
+    )
+
+
+BAND_LEVELS = [20.0, 30.0, 40.0, 50.0, 60.0]
+
+
+@given(seed=st.integers(0, 2**32 - 1))
+@settings(max_examples=15, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_every_gate_centre_is_in_the_band_of_its_own_value(sweep, seed):
+    """Walking truth for bands, at the map's own simplification: standing on a
+    gate, you hear that gate's band."""
+    rng = np.random.default_rng(seed)
+    rays, gates = slice(150, 170), slice(400, 420)
+    field = np.full(np.asarray(sweep.reflectivity).shape, np.nan)
+    window = rng.integers(30, 131, size=(20, 20)) * 0.5  # 15 to 65 dBZ in NEXRAD 0.5 dB steps
+    window[rng.random((20, 20)) < 0.1] = np.nan
+    field[rays, gates] = window
+
+    bands = exclusive_bands(field, BAND_LEVELS, sweep, simplify_m=DEFAULT_SIMPLIFY_M)
+
+    lats, lons = gate_coordinates(
+        np.asarray(sweep.azimuths)[rays], np.asarray(sweep.ranges_m)[gates],
+        np.asarray(sweep.elevations)[rays], sweep.radar_lat, sweep.radar_lon,
+    )
+    for (lower, upper), geom in bands.items():
+        expected = (window >= lower) & (window < upper)
+        inside = shapely.contains_xy(geom, lons, lats)
+        assert np.array_equal(inside, expected), (
+            f"band {lower}-{upper}: {int((inside & ~expected).sum())} gate centres inside with another value, "
+            f"{int((expected & ~inside).sum())} of its own gate centres outside"
+        )

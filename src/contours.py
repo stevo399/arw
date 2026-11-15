@@ -37,41 +37,12 @@ DEFAULT_SIMPLIFY_M = 100.0
 # overlap; two is defensive.
 SEAM_PAD_RAYS = 2
 
-# Value used for a no-data gate that has no finite neighbour at all. Such a
-# gate is never on a level crossing (every gate it touches is also no-data),
-# so the only requirement is that it sit unambiguously below every real
-# level. See `_fill_no_data` for the gates that ARE on a crossing, which do
-# not use this value.
-NO_DATA_FLOOR = -9999.0
-
 # Level membership is HALF-OPEN AND CLOSED AT THE BOTTOM: a gate belongs to
-# a level if its reflectivity is >= that level. That is the convention the
-# rest of the system already uses -- `src.map_layer._band_gate_mask`,
-# `src.detection.classify_intensity`, `src.shape_truth.measure_walk_truth`
-# all bucket with `>=` -- so the geometry is what had to move.
-#
-# contourpy's `filled(level, inf)` is strict: a value sitting exactly ON the
-# level is treated as on the boundary, not inside, and `filled(20.0, inf)`
-# over a block of exact 20.0s returns zero rings. NEXRAD reflectivity is
-# quantized to 0.5 dBZ, so exact hits on the integer band levels are not a
-# corner case: 5,912 gates on KTLX and 8,748 on KEMX sit exactly on a band
-# level, 6.5% and 7.8% of their >= 15 dBZ ground. Every one of those was in
-# the evidence a band reports (`_band_evidence`) and outside the polygon
-# that evidence was attached to.
-#
-# Contouring at `level - LEVEL_MEMBERSHIP_EPSILON` makes the geometry agree.
-# The epsilon has to be small enough not to reach the next quantum down --
-# any value in (0, 0.5) does that for quantized data -- and large enough to
-# survive float64 arithmetic at these magnitudes, where one ulp near 60 dBZ
-# is ~7e-15. 1e-6 dBZ is two millionths of the smallest real difference the
-# data can express, so it shifts an interpolated boundary between two gates
-# differing by even 1 dBZ by one part in a million of a gate.
-LEVEL_MEMBERSHIP_EPSILON = 1e-6
-
-
-def _contour_level(level: float) -> float:
-    """The value to hand contourpy so that `>= level` means inside."""
-    return float(level) - LEVEL_MEMBERSHIP_EPSILON
+# a level if its reflectivity is >= that level, the convention that
+# `src.map_layer._band_gate_mask`, `src.detection.classify_intensity` and
+# `src.shape_truth.measure_walk_truth` use.  Each level is contoured as the
+# binary mask `field >= level` (see `_contour_at_level_raw`), so membership
+# is decided per gate and a value exactly on the level is inside it.
 
 
 def _padded_axes(sweep):
@@ -114,110 +85,28 @@ def _padded_ranges(sweep):
     )
 
 
-def _neighbour_max(field: np.ndarray) -> np.ndarray:
-    """Largest finite value among each gate's four neighbours, else NaN.
-
-    The azimuth axis is periodic -- ray 0 and ray N-1 both point just either
-    side of due north -- so it is rolled, not edge-padded. The range axis is
-    not periodic: beyond the first and last range bin there is genuinely
-    nothing, which is what `_pad_for_contouring` then represents explicitly.
-
-    Four-neighbour, not eight: marching squares computes a level crossing on
-    the axis-aligned edges of each quad, so only axis-aligned neighbours can
-    ever produce one.
-    """
-    field = np.asarray(field, dtype=float)
-    neighbours = np.full((4,) + field.shape, np.nan)
-    neighbours[0] = np.roll(field, 1, axis=0)
-    neighbours[1] = np.roll(field, -1, axis=0)
-    neighbours[2, :, 1:] = field[:, :-1]
-    neighbours[3, :, :-1] = field[:, 1:]
-    finite = np.isfinite(neighbours)
-    if not finite.any():
-        return np.full(field.shape, np.nan)
-    largest = np.max(np.where(finite, neighbours, -np.inf), axis=0)
-    return np.where(np.isfinite(largest), largest, np.nan)
-
-
 def _seam_padded(array: np.ndarray) -> np.ndarray:
     return np.vstack([array, array[:SEAM_PAD_RAYS]])
 
 
-def _pad_for_contouring(field: np.ndarray):
-    """Field and neighbour-max arrays padded for contouring.
+def _pad_for_contouring(field: np.ndarray) -> np.ndarray:
+    """Field padded for contouring.
 
     Two paddings are applied:
 
     - `SEAM_PAD_RAYS` wrap-around rows, so a shape crossing due north is not
-      severed by the array edge (unchanged behaviour).
-    - one column of no-data at each end of the range axis, so echo in the
-      first or last range bin contours out to that bin's own edge instead of
-      stopping dead on its centre. `_padded_ranges` supplies the matching
+      severed by the array edge.
+    - one column of no-data (NaN) at each end of the range axis, so echo in
+      the first or last range bin contours out to that bin's own edge instead
+      of stopping dead on its centre. `_padded_ranges` supplies the matching
       coordinate extension.
 
     Returned column index c corresponds to gate index c - 1.
-
-    The neighbour-max array is returned alongside because `_fill_no_data`
-    needs it once per level and it does not depend on the level.
     """
     field = np.asarray(field, dtype=float)
-    neighbour_max = _neighbour_max(field)
-
     padded_field = _seam_padded(field)
-    padded_neighbours = _seam_padded(neighbour_max)
-
     edge = np.full((padded_field.shape[0], 1), np.nan)
-    padded_field = np.hstack([edge, padded_field, edge])
-    # The two synthetic no-data columns each have exactly one real
-    # neighbour -- the range bin they sit against -- so their neighbour-max
-    # is that bin's own value, which is what puts the contour half a gate
-    # outside it rather than on it.
-    padded_neighbours = np.hstack([
-        _seam_padded(field[:, :1]),
-        padded_neighbours,
-        _seam_padded(field[:, -1:]),
-    ])
-    return padded_field, padded_neighbours
-
-
-def _fill_no_data(padded_field: np.ndarray, neighbour_max: np.ndarray, level: float):
-    """Replace no-data with a value that puts the level crossing on the gate edge.
-
-    A gate is a physical patch of ground, not a point. The boundary between
-    an echoing gate and a gate the radar reported nothing for is a hard mask
-    edge, and it belongs half a gate out from the echoing gate's centre --
-    at that gate's own outer edge -- not on the centre itself.
-
-    Marching squares places a crossing between two nodes `v` and `s` at the
-    fraction `(v - level) / (v - s)`. The previous implementation used a flat
-    `-9999.0` for no-data, which drives that fraction to essentially zero:
-    the boundary collapsed onto the last echoing gate's CENTRE, insetting
-    every shape by half a gate all the way round its no-data boundary, and
-    shrinking an isolated echoing gate to almost nothing (measured: 4.7e-8
-    km2 for an isolated 18 dBZ gate whose ground footprint is 0.4383 km2).
-
-    Reflecting the neighbour's value about the level -- `s = 2*level - v` --
-    puts that fraction at exactly 0.5, which is the gate edge.
-
-    A no-data gate can border several echoing gates with different values,
-    and only one of them can be matched exactly. The LARGEST is used, which
-    makes every crossing fraction <= 0.5: the region can then reach a
-    neighbouring gate's edge but never cross into a cell the radar reported
-    nothing for. Using the smallest (or the mean) would recover a further
-    0.5-2% of area on the cached volumes but would let the boundary run up
-    to half a gate into unmeasured ground, which is the fabrication this
-    codebase refuses elsewhere. Measured pooled area ratios against
-    gate-summed ground, KTLX/KEMX: max 0.9922/1.0084, mean 0.9968/-, min
-    1.0037/-.
-
-    Gates whose neighbour-max is not above the level cannot be on a crossing
-    at all, so they take `NO_DATA_FLOOR`; this also keeps the sentinel
-    strictly below the level, so no-data can never read as echo.
-    """
-    sentinel = np.where(
-        neighbour_max > level, 2.0 * float(level) - neighbour_max, NO_DATA_FLOOR
-    )
-    return np.where(np.isfinite(padded_field), padded_field, sentinel)
+    return np.hstack([edge, padded_field, edge])
 
 
 def polar_vertices_to_lonlat(rows, cols, sweep) -> np.ndarray:
@@ -395,40 +284,42 @@ def contour_mask(mask: np.ndarray, sweep, simplify_m: float = DEFAULT_SIMPLIFY_M
 def _contour_at_level_raw(field: np.ndarray, level: float, sweep, padded=None):
     """Cumulative super-level-set region ('at or above `level`'), unsimplified.
 
-    `padded` is the `(padded_field, neighbour_max)` pair from
-    `_pad_for_contouring`. It does not depend on the level, so `_raw_bands`
-    builds it once and passes it in for every level rather than rebuilding
-    two full-sweep arrays per level.
+    The region is the outline of the binary mask `field >= level`, contoured
+    exactly as `contour_mask` contours a storm mask: each boundary runs
+    half a gate out from the last gate at or above the level.  A gate is a
+    patch of ground with one measured value, so its whole patch belongs to
+    its band.
 
-    No `simplify_ground_metres` call here on purpose. Set inclusion between
-    two levels of the *same* field is exact in index space ({field >= 40} is
-    always a subset of {field >= 30}), and the polar-to-geographic map is a
-    smooth, invertible coordinate change, so that inclusion survives the
-    conversion. Simplifying each level's polygon independently with
-    Douglas-Peucker does NOT preserve that inclusion -- two nearby but
-    genuinely different curves, simplified separately, can end up crossing
-    each other by hundreds of metres to a few kilometres over a long,
-    gently-curved azimuthal span (observed directly on this field: level 30
-    and level 40 contours of a 100-ray-wide test ramp, simplified
-    independently, failed containment by ~0.00026 sq deg, several sq km, in
-    scattered slivers along the arc). Callers must simplify only after
+    An earlier version interpolated between gate values.  A strong gate
+    beside much weaker ones then got a boundary near its own centre, and the
+    100 m map simplification moved that boundary past the centre: a user
+    walking the intensity layer heard a weaker band on 8.0% of 40+ dBZ
+    ground and 6.3% of 60+ dBZ ground over 8 cached volumes (2026-11-15
+    audit).  The mask outline put that at 0.0%, with 12-16% fewer vertices
+    and 26-49% less build time on the two busiest volumes.
+
+    `padded` is the padded field from `_pad_for_contouring`.  It does not
+    depend on the level, so `_raw_bands` builds it once for every level.
+
+    No `simplify_ground_metres` call here on purpose.  {field >= 40} is
+    always a subset of {field >= 30}, and contouring two nested binary masks
+    at 0.5 keeps them nested, so the inclusion is exact before
+    simplification.  Simplifying each level's polygon independently with
+    Douglas-Peucker does NOT preserve that inclusion: two nearby curves,
+    simplified separately, can cross.  Callers must simplify only after
     combining levels (see `_simplify_bands_as_coverage`), never before.
     """
     if padded is None:
         padded = _pad_for_contouring(field)
-    padded_field, neighbour_max = padded
-    # NaN means 'no data'. It must not read as 'below the level' in a way
-    # that closes the contour around the last echoing gate's CENTRE -- see
-    # `_fill_no_data`, which puts that boundary on the gate's edge instead.
-    # See LEVEL_MEMBERSHIP_EPSILON: contourpy's `filled` is strict, and this
-    # system buckets gates with `>=` everywhere else. The same effective
-    # level goes into `_fill_no_data`, so the gate-edge reflection stays
-    # centred on the level the contour is actually drawn at.
-    effective_level = _contour_level(level)
-    filled = _fill_no_data(padded_field, neighbour_max, effective_level)
+    # NaN padding and no-data gates are 0 in the mask, which already puts the
+    # 0.5 crossing half a gate out -- on the echoing gate's own edge.
+    with np.errstate(invalid="ignore"):
+        binary = (np.isfinite(padded) & (padded >= level)).astype(float)
+    if not binary.any():
+        return MultiPolygon()
 
-    generator = contour_generator(z=filled, name="serial", fill_type="OuterCode")
-    points_list, codes_list = generator.filled(effective_level, np.inf)
+    generator = contour_generator(z=binary, name="serial", fill_type="OuterCode")
+    points_list, codes_list = generator.filled(0.5, np.inf)
 
     geographic = _polygons_to_geographic(
         _rings_to_polygons(points_list, codes_list), sweep
